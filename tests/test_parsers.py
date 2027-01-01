@@ -105,6 +105,28 @@ def test_gamer520_download_gate_and_redirect_helpers():
     )
 
 
+def test_gamer520_extract_gate_href_new_markup():
+    # 新版主题：class 变为 go-downblank，门禁地址直接写在 href 里，无 data-id。
+    html = (
+        '<div class="widget widget-pay"><div class="pay-box">'
+        '<a target="_blank" href="https://www.gamer520.com/go?post_id=4121" '
+        'class="go-downblank btn btn--secondary btn--block">立即下载</a>'
+        "</div></div>"
+    )
+    assert gamer520.extract_gate_href(html) == "/go?post_id=4121"
+    rel = '<div class="widget-pay"><a href="/go?post_id=99">x</a></div>'
+    assert gamer520.extract_gate_href(rel) == "/go?post_id=99"
+    assert gamer520.extract_gate_href("<article></article>") == ""
+
+
+def test_gamer520_article_without_netdisk_links_keeps_links_empty():
+    html = '<article><div class="entry-content"><p>只有介绍，没有网盘。</p></div></article>'
+    hit = {"title": "x", "page_url": "https://www.gamer520.com/1.html"}
+    cand = gamer520.parse_article_html(html, hit)
+    # 文章页入口由 page_url 承担，links 不应再出现“文章页”伪链接。
+    assert cand.links == []
+
+
 class _FakeResponse:
     def __init__(self, text: str):
         self.text = text
@@ -143,3 +165,42 @@ def test_gamer520_resolve_article_follows_hidden_gate(monkeypatch):
     )
     assert cand.links[0].url == "https://pan.quark.cn/s/abc"
     assert cand.password == "laoquzhang.com"
+
+
+def test_gamer520_resolve_article_follows_direct_gate_href(monkeypatch):
+    """新版主题：门禁是页面里直接的 /go?post_id= 链接，无需 admin-ajax。"""
+    page_url = "https://www.gamer520.com/4121.html"
+    article_html = (
+        '<article><div class="entry-content"><p>赛博朋克2077</p></div></article>'
+        '<div class="widget-pay"><a class="go-downblank" '
+        'href="https://www.gamer520.com/go?post_id=4121">立即下载</a></div>'
+    )
+    go_html = "<script>window.location='https://520.gamers520.com/41553.html';</script>"
+    nested_html = (
+        '<div class="entry-content">'
+        '<a href="https://pan.quark.cn/s/abc">夸克网盘</a>'
+        "</div>"
+    )
+
+    class _FakeClient:
+        async def post(self, url, data=None, headers=None):
+            raise AssertionError("新版直链门禁不应触发 admin-ajax")
+
+    async def fake_fetch(client, url, **kwargs):
+        if url == page_url:
+            return _FakeResponse(article_html)
+        if url == "https://www.gamer520.com/go?post_id=4121":
+            return _FakeResponse(go_html)
+        if url == "https://520.gamers520.com/41553.html":
+            return _FakeResponse(nested_html)
+        raise AssertionError(f"unexpected fetch: {url}")
+
+    monkeypatch.setattr(gamer520, "fetch", fake_fetch)
+    monkeypatch.setattr(gamer520.random, "uniform", lambda *_: 0)
+    cand = asyncio.run(
+        gamer520.resolve_article(
+            _FakeClient(),
+            {"title": "赛博朋克2077", "page_url": page_url},
+        )
+    )
+    assert [link.url for link in cand.links] == ["https://pan.quark.cn/s/abc"]
