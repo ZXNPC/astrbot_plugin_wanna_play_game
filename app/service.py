@@ -12,7 +12,8 @@ from .matcher import normalize, rank_hits
 from .result import candidate_from_dict, candidate_to_dict
 
 # 解析策略变更时递增，避免命中上一版缓存的旧链接结构。
-SEARCH_CACHE_VERSION = 2
+# v3：links 不再包含“文章页”伪链接，且门禁支持新版 /go 直链。
+SEARCH_CACHE_VERSION = 3
 
 
 @dataclass

@@ -16,8 +16,10 @@ from .http_client import fetch
 from .result import Candidate, DownloadLink
 
 SEARCH_URL = "https://www.gamer520.com/"
+# 站点会把下载文章放到子域（如实测中的 https://520.gamers520.com/41553.html），
+# 因此允许任意子域标签，否则门禁重定向后的真实下载页会被拒之门外。
 ARTICLE_URL_RE = re.compile(
-    r"^https?://(?:www\.)?(?:gamer520|gamers520)\.com/\d+\.html$",
+    r"^https?://(?:[\w-]+\.)*(?:gamer520|gamers520)\.com/\d+\.html$",
     re.IGNORECASE,
 )
 NETDISK_RE = re.compile(
@@ -35,6 +37,9 @@ NON_GAME_CATEGORY_SLUGS = (
 PWD_RE = re.compile(r"pwd=([a-zA-Z0-9]+)", re.IGNORECASE)
 PASSWORD_RE = re.compile(r"解压密码\s*[:：]\s*([^\s|<]+)")
 REDIRECT_RE = re.compile(r"""window\.location\s*=\s*['"]([^'"]+)['"]""", re.IGNORECASE)
+# 新版主题把下载门禁直接渲染成 /go?post_id=<id> 链接（class 变为 go-downblank，
+# 且不再带 data-id），必须同时识别该形态，否则门禁解析整体失效。
+GATE_HREF_RE = re.compile(r"/go\?post_id=(\d+)", re.IGNORECASE)
 MAX_GATE_DEPTH = 3
 
 HOST_LABELS = (
@@ -142,15 +147,17 @@ def _extract_download_links(soup: BeautifulSoup, page_url: str):
 
 
 def parse_article_html(html: str, hit: dict) -> Candidate:
-    """解析文章页可见网盘链接；无链接时返回文章页作为入口。"""
+    """解析文章页可见网盘链接；links 只放真实网盘链接，可为空。
+
+    文章页入口统一由 Candidate.page_url 承担（格式化层会单独渲染），
+    不再往 links 里塞“文章页”伪链接——那会让文章页在回复中出现两次。
+    """
     soup = BeautifulSoup(html, "html.parser")
     page_url = hit.get("page_url", "")
     links = _extract_download_links(soup, page_url)
     content = _content_container(soup)
     m = PASSWORD_RE.search(content.get_text(" ", strip=True) or html)
     password = m.group(1).strip() if m else ""
-    if not links:
-        links.append(DownloadLink("文章页", page_url))
     return Candidate(
         source="gamer520.com",
         title=hit.get("title", ""),
@@ -161,8 +168,23 @@ def parse_article_html(html: str, hit: dict) -> Candidate:
     )
 
 
+def extract_gate_href(html: str) -> str:
+    """提取新版主题直接渲染的门禁地址（/go?post_id=…），无则返回空串。
+
+    优先限定在付费组件（.widget-pay）内匹配，避免误取侧栏/正文里指向
+    其他文章的门禁链接。
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    anchors = soup.select(".widget-pay a[href]") + soup.select("a[href]")
+    for a in anchors:
+        match = GATE_HREF_RE.search(a.get("href") or "")
+        if match:
+            return match.group(0)
+    return ""
+
+
 def extract_download_gate(html: str):
-    """从文章/侧栏提取“获取资源/立即获取”的 post_id。"""
+    """从文章/侧栏提取旧版“获取资源/立即获取”的 post_id。"""
     soup = BeautifulSoup(html, "html.parser")
     for a in soup.select(".go-down[data-id], .widget-pay .go-down[data-id]"):
         post_id = (a.get("data-id") or "").strip()
@@ -212,20 +234,28 @@ async def _resolve_hidden_links(
     depth: int = 0,
     seen: set | None = None,
 ):
-    """跟随“立即获取”链路，尽量拿到真实网盘地址。"""
+    """跟随“立即获取”链路，尽量拿到真实网盘地址。
+
+    新版主题在页面里直接渲染 /go?post_id= 门禁链接，优先使用；
+    旧版主题只有 .go-down[data-id]，需要走 admin-ajax 换取门禁地址。
+    """
     if depth >= MAX_GATE_DEPTH:
         return []
     seen = seen or set()
     if page_url in seen:
         return []
     seen.add(page_url)
-    post_id = extract_download_gate(html)
-    if not post_id:
-        return []
-    gate_url = await _request_gate_url(client, page_url, post_id)
-    if not gate_url:
-        return []
-    gate_url = urljoin(page_url, gate_url)
+    gate_url = extract_gate_href(html)
+    if gate_url:
+        gate_url = urljoin(page_url, gate_url)
+    else:
+        post_id = extract_download_gate(html)
+        if not post_id:
+            return []
+        gate_url = await _request_gate_url(client, page_url, post_id)
+        if not gate_url:
+            return []
+        gate_url = urljoin(page_url, gate_url)
     if NETDISK_RE.search(gate_url):
         link = DownloadLink(_netdisk_label(gate_url), gate_url)
         _extract_code(link)
@@ -270,20 +300,21 @@ async def resolve_article(client, hit: dict) -> Candidate:
     page_url = hit.get("page_url", "")
     resp = await fetch(client, page_url)
     candidate = parse_article_html(resp.text, hit)
-    static_links = [link for link in candidate.links if link.url != page_url]
     hidden_links = []
     try:
         hidden_links = await _resolve_hidden_links(client, page_url, resp.text)
     except Exception:
         hidden_links = []
-    merged = hidden_links + static_links
+    merged = hidden_links + candidate.links
     unique = []
     seen = set()
     for link in merged:
         if link.url not in seen:
             seen.add(link.url)
             unique.append(link)
-    candidate.links = unique or [DownloadLink("文章页", page_url)]
+    # 未解析到网盘链接时保持 links 为空：文章页入口由 page_url 字段承担，
+    # 格式化层会渲染，不能再补一条伪链接造成重复。
+    candidate.links = unique
     return candidate
 
 
@@ -293,5 +324,5 @@ def fallback_candidate(hit: dict) -> Candidate:
         title=hit.get("title", ""),
         page_url=hit.get("page_url", ""),
         kind="body",
-        links=[DownloadLink("文章页", hit.get("page_url", ""))],
+        links=[],
     )

@@ -128,3 +128,20 @@ def test_cached_onlinefix_guarded_links_are_filtered():
     assert "uploads.online-fix.me" not in text
     assert "详情页: https://online-fix.me/x.html" in text
     assert "mega.nz/file/abc" in text
+
+
+def test_gamer520_without_netdisk_links_prints_page_url_once():
+    """回归：无网盘链接时文章页地址只出现一次，不再被伪链接重复渲染。"""
+    report = SearchReport(query="赛博朋克2077", onlinefix_ok=True, gamer520_ok=True)
+    report.gamer520_candidates.append(
+        Candidate(
+            source="gamer520.com",
+            title="赛博朋克2077 终极典藏版",
+            page_url="https://www.gamer520.com/4121.html",
+            kind="body",
+            links=[],
+        )
+    )
+    text = format_report(report)
+    assert text.count("https://www.gamer520.com/4121.html") == 1
+    assert "文章页: https://www.gamer520.com/4121.html" in text
